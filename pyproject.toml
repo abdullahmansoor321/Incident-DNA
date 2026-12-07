@@ -1,0 +1,22 @@
+[project]
+name = "idna"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "abdullahmansoor321", email = "abdullahmansoor221@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.68.2",
+    "httpx>=0.29.0",
+    "psycopg[binary]>=3.3.9",
+    "uvicorn>=0.55.0",
+]
+
+[project.scripts]
+idna = "idna:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"

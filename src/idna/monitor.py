@@ -1,0 +1,62 @@
+import httpx
+import time
+import psycopg
+
+from database import create_incident, resolve_incident
+
+url = "http://localhost:8001/health"
+
+application_name = "Test Application"
+
+failure_count = 0
+
+while True:
+
+    error = None
+
+    try:
+        response = httpx.get(url, timeout=5)
+
+        if response.status_code == 200:
+            print("Application is available")
+
+        else:
+            error = f"HTTP {response.status_code}"
+
+    except httpx.RequestError as e:
+        error = str(e)
+
+    try:
+
+        if error is None:
+
+            failure_count = 0
+
+            resolved = resolve_incident(url)
+
+            if resolved > 0:
+                print("Incident resolved!")
+
+        else:
+
+            failure_count += 1
+
+            print("Health check failed:", error)
+            print("Failure count:", failure_count)
+
+            if failure_count >= 3:
+
+                incident_id = create_incident(
+                    application_name,
+                    url,
+                    failure_count,
+                    error
+                )
+
+                if incident_id is not None:
+                    print("Incident created:", incident_id)
+
+    except psycopg.Error as e:
+        print("IncidentDNA database error:", e)
+
+    time.sleep(5)
