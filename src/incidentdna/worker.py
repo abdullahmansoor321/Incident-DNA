@@ -4,7 +4,8 @@ import psycopg
 from database import (
     claim_pending_job,
     complete_job,
-    fail_job
+    fail_job,
+    is_incident_open,
 )
 from investigator import investigate
 from notifier import notify_investigation_completed
@@ -47,12 +48,15 @@ while True:
             print(report)
             print("=" * 60 + "\n")
 
-            notify_investigation_completed(
-                incident_id=job["incident_id"],
-                job_id=job_id,
-                app_name=job["application_name"],
-                report=report,
-            )
+            if is_incident_open(job["incident_id"]):
+                notify_investigation_completed(
+                    incident_id=job["incident_id"],
+                    job_id=job_id,
+                    app_name=job["application_name"],
+                    report=report,
+                )
+            else:
+                print("Incident already resolved; skipping post-recovery Discord alert.")
 
     except psycopg.Error:
 

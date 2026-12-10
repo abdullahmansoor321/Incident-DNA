@@ -9,8 +9,7 @@ def _to_local_naive(dt: datetime | None) -> datetime | None:
         return dt.astimezone().replace(tzinfo=None)
     return dt
 
-
-def create_incident(application_name, health_url, failure_count, error):
+def create_incident(application_name, health_url, failure_count, error, last_log_error=None):
 
     with psycopg.connect(connect_timeout=5) as conn:
 
@@ -22,9 +21,10 @@ def create_incident(application_name, health_url, failure_count, error):
                 application_name,
                 health_url,
                 failure_count,
-                error
+                error,
+                last_log_error
             )
-            VALUES (%s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s)
 
             ON CONFLICT (health_url)
             WHERE status = 'OPEN'
@@ -32,7 +32,7 @@ def create_incident(application_name, health_url, failure_count, error):
 
             RETURNING id
             """,
-            (application_name, health_url, failure_count, error)
+            (application_name, health_url, failure_count, error, last_log_error)
         )
 
         result = cursor.fetchone()
@@ -53,15 +53,15 @@ def create_incident(application_name, health_url, failure_count, error):
         return incident_id
 
 
-def maybe_schedule_followup(health_url, observed_error, latest_error_log_dt):
-    """If an OPEN incident has no active job and new evidence arrived, create a follow-up job."""
+def maybe_schedule_followup(health_url, observed_error, latest_error_dt, latest_error_msg):
+    """Create a follow-up job ONLY if an active job isn't running AND a genuinely new/different error appeared."""
 
     with psycopg.connect(connect_timeout=5) as conn:
         cursor = conn.cursor()
 
         cursor.execute(
             """
-            SELECT id, error
+            SELECT id, error, last_log_error
             FROM incidents
             WHERE health_url = %s
               AND status = 'OPEN'
@@ -72,7 +72,7 @@ def maybe_schedule_followup(health_url, observed_error, latest_error_log_dt):
         if incident_row is None:
             return None
 
-        incident_id, previous_error = incident_row
+        incident_id, previous_error, previous_log_error = incident_row
 
         cursor.execute(
             """
@@ -91,23 +91,25 @@ def maybe_schedule_followup(health_url, observed_error, latest_error_log_dt):
 
         last_job_time = _to_local_naive(job_row[1]) if job_row else None
         error_changed = (observed_error != previous_error)
-        new_error_logged = (
-            latest_error_log_dt is not None
-            and (last_job_time is None or latest_error_log_dt > last_job_time)
+        new_distinct_log_error = (
+            latest_error_dt is not None
+            and latest_error_msg is not None
+            and latest_error_msg != previous_log_error
+            and (last_job_time is None or latest_error_dt > last_job_time)
         )
 
-        if not (error_changed or new_error_logged):
+        if not (error_changed or new_distinct_log_error):
             return None
 
-        if error_changed:
-            cursor.execute(
-                """
-                UPDATE incidents
-                SET error = %s
-                WHERE id = %s
-                """,
-                (observed_error, incident_id)
-            )
+        cursor.execute(
+            """
+            UPDATE incidents
+            SET error = %s,
+                last_log_error = COALESCE(%s, last_log_error)
+            WHERE id = %s
+            """,
+            (observed_error, latest_error_msg, incident_id)
+        )
 
         cursor.execute(
             """
@@ -122,6 +124,18 @@ def maybe_schedule_followup(health_url, observed_error, latest_error_log_dt):
         )
         new_job = cursor.fetchone()
         return new_job[0] if new_job else None
+
+
+def is_incident_open(incident_id: int) -> bool:
+    """Return True if the incident is still OPEN."""
+    with psycopg.connect(connect_timeout=5) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT status FROM incidents WHERE id = %s",
+            (incident_id,),
+        )
+        row = cursor.fetchone()
+        return row is not None and row[0] == "OPEN"
 
 
 def resolve_incident(health_url):

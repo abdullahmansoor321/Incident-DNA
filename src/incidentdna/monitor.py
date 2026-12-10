@@ -7,7 +7,7 @@ from database import (
     maybe_schedule_followup,
     resolve_incident,
 )
-from evidence import get_latest_error_log_time
+from evidence import get_latest_error_log_info
 from notifier import notify_incident_opened, notify_incident_resolved
 
 url = "http://localhost:8001/health"
@@ -53,11 +53,14 @@ while True:
 
             if failure_count >= 3:
 
+                latest_err_dt, latest_err_msg = get_latest_error_log_info()
+
                 incident_id = create_incident(
                     application_name,
                     url,
                     failure_count,
-                    error
+                    error,
+                    latest_err_msg,
                 )
 
                 if incident_id is not None:
@@ -67,11 +70,12 @@ while True:
                     followup_job_id = maybe_schedule_followup(
                         url,
                         error,
-                        get_latest_error_log_time(),
+                        latest_err_dt,
+                        latest_err_msg,
                     )
                     if followup_job_id is not None:
                         print("New evidence detected! Follow-up job created:", followup_job_id)
-
+                        
     except psycopg.Error as e:
         print("IncidentDNA database error:", e)
 

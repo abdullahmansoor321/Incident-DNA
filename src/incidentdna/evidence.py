@@ -67,22 +67,22 @@ def get_logs_for_incident(
 
     return "\n".join(filtered[-max_lines:])
 
-
-def get_latest_error_log_time() -> datetime | None:
-    """Return local naive datetime of the most recent ERROR line in test_app.log."""
+def get_latest_error_log_info() -> tuple[datetime | None, str | None]:
+    """Return (local_naive_dt, error_message) of the most recent ERROR line in test_app.log."""
     log_path = Path("logs/test_app.log")
     if not log_path.exists():
-        return None
+        return None, None
 
     lines = log_path.read_text(encoding="utf-8").splitlines()
     for line in reversed(lines):
         if " - ERROR - " in line:
             try:
-                return datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S")
+                dt = datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S")
+                msg = line.split(" - ERROR - ", 1)[1].strip()
+                return dt, msg
             except ValueError:
                 continue
-    return None
-
+    return None, None
 
 if __name__ == "__main__":
     print(get_logs_for_incident(datetime.now(), minutes_before=60))
