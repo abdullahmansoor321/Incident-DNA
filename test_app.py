@@ -1,4 +1,5 @@
 from fastapi import FastAPI
+from contextlib import asynccontextmanager
 import logging
 import os
 
@@ -10,17 +11,26 @@ logging.basicConfig(
     force=True
 )
 
-logging.info("Application is starting")
 
-app_mode = os.getenv("DEMO_APP_MODE", "normal")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logging.info("Application is starting")
 
-if app_mode != "normal":
+    app_mode = os.getenv("DEMO_APP_MODE", "normal")
 
-    logging.error("Invalid application mode configuration")
+    if app_mode != "normal":
+        logging.error("Invalid application mode configuration")
+        raise RuntimeError("Application startup failed")
 
-    raise RuntimeError("Application startup failed")
+    logging.info("Application startup completed")
 
-app = FastAPI()
+    yield
+
+    logging.info("Application is shutting down")
+
+
+app = FastAPI(lifespan=lifespan)
+
 
 @app.get("/health")
 def health():
