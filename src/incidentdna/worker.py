@@ -31,7 +31,7 @@ while True:
 
         except Exception as e:
 
-            error_message = type(e).__name__
+            error_message = f"{type(e).__name__}: {e}"[:500]
 
             fail_job(job_id, error_message)
 

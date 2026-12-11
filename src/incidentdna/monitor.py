@@ -72,10 +72,11 @@ while True:
                         error,
                         latest_err_dt,
                         latest_err_msg,
+                        failure_count=failure_count,
                     )
                     if followup_job_id is not None:
                         print("New evidence detected! Follow-up job created:", followup_job_id)
-                        
+
     except psycopg.Error as e:
         print("IncidentDNA database error:", e)
 

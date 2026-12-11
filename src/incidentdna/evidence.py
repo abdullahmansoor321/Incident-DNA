@@ -22,9 +22,10 @@ def _to_local_naive(value) -> datetime | None:
 def get_logs_for_incident(
     detected_at,
     minutes_before: int = 5,
-    max_lines: int = 50,
+    max_lines: int = 80,
+    future_buffer_seconds: int = 15,
 ) -> str:
-    """Retrieve application logs starting `minutes_before` minutes before `detected_at`."""
+    """Retrieve application logs from `minutes_before` before `detected_at` up to `detected_at + future_buffer_seconds`."""
 
     log_path = Path("logs/test_app.log")
 
@@ -46,13 +47,14 @@ def get_logs_for_incident(
         )
 
     start_dt = target_dt - timedelta(minutes=safe_minutes)
+    end_dt = target_dt + timedelta(seconds=max(0, future_buffer_seconds))
     filtered: list[str] = []
     include_entry = False
 
     for line in lines:
         try:
             log_dt = datetime.strptime(line[:19], "%Y-%m-%d %H:%M:%S")
-            include_entry = log_dt >= start_dt
+            include_entry = start_dt <= log_dt <= end_dt
         except ValueError:
             pass
 
@@ -61,11 +63,14 @@ def get_logs_for_incident(
 
     if not filtered:
         return (
-            f"No application logs found since {start_dt.strftime('%Y-%m-%d %H:%M:%S')} "
-            f"({safe_minutes} minutes before incident detection)."
+            f"No application logs found between "
+            f"{start_dt.strftime('%Y-%m-%d %H:%M:%S')} and "
+            f"{end_dt.strftime('%Y-%m-%d %H:%M:%S')} "
+            f"({safe_minutes} minutes before target timestamp)."
         )
 
     return "\n".join(filtered[-max_lines:])
+
 
 def get_latest_error_log_info() -> tuple[datetime | None, str | None]:
     """Return (local_naive_dt, error_message) of the most recent ERROR line in test_app.log."""
@@ -83,6 +88,7 @@ def get_latest_error_log_info() -> tuple[datetime | None, str | None]:
             except ValueError:
                 continue
     return None, None
+
 
 if __name__ == "__main__":
     print(get_logs_for_incident(datetime.now(), minutes_before=60))

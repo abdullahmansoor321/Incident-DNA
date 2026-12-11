@@ -9,6 +9,7 @@ def _to_local_naive(dt: datetime | None) -> datetime | None:
         return dt.astimezone().replace(tzinfo=None)
     return dt
 
+
 def create_incident(application_name, health_url, failure_count, error, last_log_error=None):
 
     with psycopg.connect(connect_timeout=5) as conn:
@@ -30,9 +31,9 @@ def create_incident(application_name, health_url, failure_count, error, last_log
             WHERE status = 'OPEN'
             DO NOTHING
 
-            RETURNING id
+            RETURNING id, detected_at
             """,
-            (application_name, health_url, failure_count, error, last_log_error)
+            (application_name, health_url, failure_count, error, last_log_error),
         )
 
         result = cursor.fetchone()
@@ -40,21 +41,32 @@ def create_incident(application_name, health_url, failure_count, error, last_log
         if result is None:
             return None
 
-        incident_id = result[0]
+        incident_id, detected_at = result
 
         cursor.execute(
             """
-            INSERT INTO investigation_jobs (incident_id)
-            VALUES (%s)
+            INSERT INTO investigation_jobs (
+                incident_id,
+                job_type,
+                trigger_error,
+                triggered_at
+            )
+            VALUES (%s, 'INITIAL', %s, %s)
             """,
-            (incident_id,)
+            (incident_id, error, detected_at),
         )
 
         return incident_id
 
 
-def maybe_schedule_followup(health_url, observed_error, latest_error_dt, latest_error_msg):
-    """Create a follow-up job ONLY if an active job isn't running AND a genuinely new/different error appeared."""
+def maybe_schedule_followup(
+    health_url,
+    observed_error,
+    latest_error_dt,
+    latest_error_msg,
+    failure_count: int | None = None,
+):
+    """Update open incident failure_count and schedule a follow-up job ONLY if no active job exists and a new error appeared."""
 
     with psycopg.connect(connect_timeout=5) as conn:
         cursor = conn.cursor()
@@ -66,13 +78,23 @@ def maybe_schedule_followup(health_url, observed_error, latest_error_dt, latest_
             WHERE health_url = %s
               AND status = 'OPEN'
             """,
-            (health_url,)
+            (health_url,),
         )
         incident_row = cursor.fetchone()
         if incident_row is None:
             return None
 
         incident_id, previous_error, previous_log_error = incident_row
+
+        if failure_count is not None:
+            cursor.execute(
+                """
+                UPDATE incidents
+                SET failure_count = GREATEST(failure_count, %s)
+                WHERE id = %s
+                """,
+                (failure_count, incident_id),
+            )
 
         cursor.execute(
             """
@@ -82,7 +104,7 @@ def maybe_schedule_followup(health_url, observed_error, latest_error_dt, latest_
             ORDER BY id DESC
             LIMIT 1
             """,
-            (incident_id,)
+            (incident_id,),
         )
         job_row = cursor.fetchone()
 
@@ -90,7 +112,7 @@ def maybe_schedule_followup(health_url, observed_error, latest_error_dt, latest_
             return None
 
         last_job_time = _to_local_naive(job_row[1]) if job_row else None
-        error_changed = (observed_error != previous_error)
+        error_changed = observed_error != previous_error
         new_distinct_log_error = (
             latest_error_dt is not None
             and latest_error_msg is not None
@@ -108,19 +130,25 @@ def maybe_schedule_followup(health_url, observed_error, latest_error_dt, latest_
                 last_log_error = COALESCE(%s, last_log_error)
             WHERE id = %s
             """,
-            (observed_error, latest_error_msg, incident_id)
+            (observed_error, latest_error_msg, incident_id),
         )
 
         cursor.execute(
             """
-            INSERT INTO investigation_jobs (incident_id)
-            VALUES (%s)
+            INSERT INTO investigation_jobs (
+                incident_id,
+                job_type,
+                previous_error,
+                trigger_error,
+                triggered_at
+            )
+            VALUES (%s, 'FOLLOWUP', %s, %s, CURRENT_TIMESTAMP)
             ON CONFLICT (incident_id)
             WHERE status IN ('PENDING', 'RUNNING')
             DO NOTHING
             RETURNING id
             """,
-            (incident_id,)
+            (incident_id, previous_error, observed_error),
         )
         new_job = cursor.fetchone()
         return new_job[0] if new_job else None
@@ -152,20 +180,33 @@ def resolve_incident(health_url):
             WHERE health_url = %s
               AND status = 'OPEN'
             """,
-            (health_url,)
+            (health_url,),
         )
 
         return cursor.rowcount
 
 
-def claim_pending_job():
+def claim_pending_job(stale_minutes: int = 5):
 
     with psycopg.connect(
         connect_timeout=5,
-        row_factory=psycopg.rows.dict_row
+        row_factory=psycopg.rows.dict_row,
     ) as conn:
 
         cursor = conn.cursor()
+
+        # Reclaim stale RUNNING jobs if a previous worker crashed mid-investigation
+        cursor.execute(
+            """
+            UPDATE investigation_jobs
+            SET status = 'FAILED',
+                error_message = 'WorkerTimeoutError: stale RUNNING job reclaimed',
+                completed_at = CURRENT_TIMESTAMP
+            WHERE status = 'RUNNING'
+              AND COALESCE(started_at, created_at) < CURRENT_TIMESTAMP - (%s * INTERVAL '1 minute')
+            """,
+            (stale_minutes,),
+        )
 
         cursor.execute(
             """
@@ -179,7 +220,8 @@ def claim_pending_job():
             )
 
             UPDATE investigation_jobs AS j
-            SET status = 'RUNNING'
+            SET status = 'RUNNING',
+                started_at = CURRENT_TIMESTAMP
 
             FROM next_job, incidents AS i
 
@@ -188,6 +230,10 @@ def claim_pending_job():
 
             RETURNING
                 j.id AS job_id,
+                j.job_type,
+                j.previous_error,
+                COALESCE(j.trigger_error, i.error) AS trigger_error,
+                COALESCE(j.triggered_at, i.detected_at) AS triggered_at,
                 i.id AS incident_id,
                 i.application_name,
                 i.health_url,
@@ -217,7 +263,7 @@ def complete_job(job_id, report):
             WHERE id = %s
             AND status = 'RUNNING'
             """,
-            (report, job_id)
+            (report, job_id),
         )
 
 
@@ -238,11 +284,12 @@ def fail_job(job_id, error_message):
             WHERE id = %s
             AND status = 'RUNNING'
             """,
-            (error_message, job_id)
+            (error_message, job_id),
         )
 
+
 def get_incidents_with_jobs(limit: int = 20):
-    """Fetch recent incidents along with their investigation jobs for the dashboard."""
+    """Fetch recent incidents along with all of their investigation jobs for the dashboard."""
     with psycopg.connect(
         connect_timeout=5,
         row_factory=psycopg.rows.dict_row,
@@ -250,6 +297,20 @@ def get_incidents_with_jobs(limit: int = 20):
         cursor = conn.cursor()
         cursor.execute(
             """
+            WITH recent_incidents AS (
+                SELECT
+                    id,
+                    application_name,
+                    health_url,
+                    detected_at,
+                    resolved_at,
+                    failure_count,
+                    error,
+                    status
+                FROM incidents
+                ORDER BY id DESC
+                LIMIT %s
+            )
             SELECT
                 i.id AS incident_id,
                 i.application_name,
@@ -261,16 +322,18 @@ def get_incidents_with_jobs(limit: int = 20):
                 i.status AS incident_status,
                 j.id AS job_id,
                 j.status AS job_status,
+                j.job_type,
+                j.trigger_error,
+                j.triggered_at,
                 j.created_at AS job_created_at,
                 j.completed_at AS job_completed_at,
                 j.report,
                 j.error_message AS job_error
-            FROM incidents AS i
+            FROM recent_incidents AS i
             LEFT JOIN investigation_jobs AS j ON j.incident_id = i.id
             ORDER BY i.id DESC, j.id DESC
-            LIMIT %s
             """,
-            (limit * 3,),
+            (limit,),
         )
         rows = cursor.fetchall()
 
@@ -278,8 +341,6 @@ def get_incidents_with_jobs(limit: int = 20):
     for row in rows:
         inc_id = row["incident_id"]
         if inc_id not in incidents_map:
-            if len(incidents_map) >= limit:
-                continue
             incidents_map[inc_id] = {
                 "id": inc_id,
                 "application_name": row["application_name"],
@@ -296,6 +357,9 @@ def get_incidents_with_jobs(limit: int = 20):
                 {
                     "id": row["job_id"],
                     "status": row["job_status"],
+                    "job_type": row["job_type"],
+                    "trigger_error": row["trigger_error"],
+                    "triggered_at": row["triggered_at"].isoformat() if row["triggered_at"] else None,
                     "created_at": row["job_created_at"].isoformat() if row["job_created_at"] else None,
                     "completed_at": row["job_completed_at"].isoformat() if row["job_completed_at"] else None,
                     "report": row["report"],
